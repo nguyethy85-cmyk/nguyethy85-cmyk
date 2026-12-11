@@ -1,0 +1,107 @@
+name: Download and Decrypt playlist.enc
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions schedule has a 5-minute minimum; this runs every 5 minutes (UTC).
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: decrypt-playlist
+  cancel-in-progress: true
+
+jobs:
+  decrypt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install AES library
+        run: python -m pip install --upgrade pycryptodome
+
+      - name: Download and decrypt playlist.enc
+        env:
+          PLAYLIST_URL: https://tv.ngoibut-cachmang.workers.dev/playlist.enc
+          PLAYLIST_KEY_HEX: ${{ secrets.PLAYLIST_KEY_HEX }}
+        run: |
+          python - <<'PY'
+          import base64
+          import os
+          import sys
+          import urllib.request
+          from Crypto.Cipher import AES
+          from Crypto.Util.Padding import unpad
+
+          url = os.environ['PLAYLIST_URL']
+          key_hex = os.environ.get('PLAYLIST_KEY_HEX', '').strip()
+
+          if len(key_hex) != 64:
+              sys.exit('ERROR: Add PLAYLIST_KEY_HEX in GitHub Actions secrets (64 hex characters / 32 bytes).')
+          try:
+              key = bytes.fromhex(key_hex)
+          except ValueError:
+              sys.exit('ERROR: PLAYLIST_KEY_HEX is not valid hexadecimal.')
+          if len(key) != 32:
+              sys.exit('ERROR: PLAYLIST_KEY_HEX must decode to exactly 32 bytes.')
+
+          request = urllib.request.Request(
+              url,
+              headers={'User-Agent': 'Mozilla/5.0 GitHubActions-PlaylistUpdater'}
+          )
+          with urllib.request.urlopen(request, timeout=30) as response:
+              raw = response.read()
+              status = response.status
+          if status != 200 or not raw:
+              sys.exit(f'ERROR: playlist endpoint returned HTTP {status} or an empty response.')
+
+          # Assumed container format: Base64(IV[16 bytes] || AES-CBC ciphertext).
+          try:
+              encoded = b''.join(raw.split())
+              blob = base64.b64decode(encoded, validate=True)
+          except Exception as exc:
+              sys.exit(f'ERROR: response is not valid Base64: {exc}')
+
+          if len(blob) < 32:
+              sys.exit('ERROR: decoded payload is too short for a 16-byte IV and one AES block.')
+          iv, ciphertext = blob[:16], blob[16:]
+          if len(ciphertext) % AES.block_size:
+              sys.exit('ERROR: ciphertext length is not a multiple of 16; the assumed format/mode may be wrong.')
+
+          try:
+              plaintext = unpad(AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext), AES.block_size)
+          except ValueError as exc:
+              sys.exit(f'ERROR: AES decryption/padding failed. Check the key, IV layout, and cipher mode: {exc}')
+
+          # Refuse to publish garbage if decryption produced an unexpected payload.
+          text = plaintext.decode('utf-8-sig')
+          if '#EXTM3U' not in text[:512]:
+              sys.exit('ERROR: decrypted content does not look like an M3U playlist; output was not written.')
+
+          with open('playlist.m3u', 'w', encoding='utf-8', newline='\n') as output:
+              output.write(text)
+          print(f'Success: wrote playlist.m3u ({len(plaintext)} bytes).')
+          PY
+
+      - name: Commit updated playlist
+        run: |
+          if git diff --quiet -- playlist.m3u; then
+            echo 'playlist.m3u is unchanged.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add playlist.m3u
+          git commit -m 'Update decrypted playlist'
+          git push origin HEAD:main
+          
